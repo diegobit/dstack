@@ -11,8 +11,9 @@
 """docextract — local document -> text / markdown / structured JSON on macOS.
 
 Routes each input to the most accurate engine available (benchmarked, see the skill's
-report): PDF text layers via PyMuPDF, image-only pages via Apple's Vision OCR,
-Office formats via MarkItDown.
+report): PDF markdown, Word and PowerPoint via bloodparse, plain PDF text via PyMuPDF,
+image-only pages via Apple's Vision OCR, spreadsheets via openpyxl, the rest via
+MarkItDown. PDF pages that bloodparse reads badly go to pymupdf4llm.
 
   docextract FILE...                 -> markdown to stdout
   docextract FILE -o out.md          -> markdown to a file
@@ -20,13 +21,18 @@ Office formats via MarkItDown.
   docextract FILE --json             -> structured JSON (per page, with OCR flags)
   docextract FILE --text             -> plain text, no markdown decoration
   docextract FILE --screenshot DIR   -> render pages to PNG (for visual inspection)
+  docextract FILE --engine classic   -> the engines used before bloodparse
 
 Exit codes: 0 ok, 1 hard failure, 3 produced no text at all.
 """
 from __future__ import annotations
 
 import argparse
+import collections
+import concurrent.futures as cf
 import contextlib
+import functools
+import html
 import json
 import os
 import re
@@ -51,6 +57,17 @@ SUPPORTED = PDF_EXT | IMG_EXT | OFFICE_EXT
 # A page with fewer than this many extractable chars is treated as needing OCR.
 TEXT_LAYER_MIN_CHARS = 80
 OCR_DPI = 300
+OCR_JOBS = 8
+
+# bloodparse (https://github.com/doug-andrade/bloodparse) is optional: without it the
+# classic engines do all the work.
+BLOODPARSE_EXT = {'.docx', '.pptx'}
+BLOODPARSE_TIMEOUT = 120
+BLOODPARSE_PAGE_BREAK = '\n\n-----\n\n'
+# Below this share of a page's words, its bloodparse markdown is not trusted.
+MIN_COVERAGE = 0.9
+# Fewer invisible characters than this are ignored (stray spaces, a bullet).
+MIN_HIDDEN_CHARS = 8
 
 
 def warn(msg):
@@ -110,6 +127,175 @@ def vision_ocr(png_path, as_json=False):
         warn(f'vision OCR failed on {png_path}: {r.stderr.decode()[-200:]}')
         return None
     return r.stdout.decode('utf-8', 'replace')
+
+
+def vision_lines(png_path):
+    """Vision OCR with each row of the page on one line.
+
+    Vision returns loose pieces of text. Printed one by one they separate every label of a
+    scanned form or table from its value, so put the pieces of a row back together.
+    """
+    raw = vision_ocr(png_path, as_json=True)
+    if not raw:
+        return raw
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return vision_ocr(png_path)
+    return layout_lines(data.get('items', []), data.get('width') or 1)
+
+
+def find_gutter(items, width):
+    """x of the white strip between two columns of running text, or None.
+
+    Both sides must hold many long pieces: a form has short labels on one side and has to be
+    read across, two columns of prose have to be read one after the other.
+    """
+    best = None
+    for step in range(30, 71):
+        x = width * step / 100
+        crossing = sum(1 for o in items if o['x'] < x < o['x'] + o['width'])
+        if crossing > 0.1 * len(items):
+            continue
+        wide = [o for o in items if o['width'] > 0.25 * width and len(o['text']) > 25]
+        left = sum(1 for o in wide if o['x'] + o['width'] <= x)
+        right = sum(1 for o in wide if o['x'] >= x)
+        if min(left, right) >= 8 and left + right >= 0.6 * len(items):
+            if best is None or crossing < best[0]:
+                best = (crossing, x)
+    return best[1] if best else None
+
+
+def layout_lines(items, width):
+    """Reading order for OCR pieces: rows across, or column by column for running text."""
+    gutter = find_gutter(items, width)
+    if gutter is not None:
+        out, run = [], []
+
+        def flush():
+            for side in (True, False):
+                part = [o for o in run if (o['x'] + o['width'] / 2 < gutter) == side]
+                if part:
+                    out.append(_rows(part))
+            run.clear()
+
+        for o in sorted(items, key=lambda o: o['y']):
+            if o['x'] < gutter < o['x'] + o['width']:  # a heading over both columns
+                flush()
+                out.append(o['text'])
+            else:
+                run.append(o)
+        flush()
+        return '\n'.join(out)
+    return _rows(items)
+
+
+def _rows(items):
+    rows = []
+    for o in sorted(items, key=lambda o: o['y'] + o['height'] / 2):
+        for row in reversed(rows[-6:]):
+            first = row[0]
+            overlap = (min(first['y'] + first['height'], o['y'] + o['height'])
+                       - max(first['y'], o['y']))
+            beside = all(o['x'] >= p['x'] + 0.9 * p['width'] or
+                         o['x'] + 0.9 * o['width'] <= p['x'] for p in row)
+            if overlap > 0.5 * min(first['height'], o['height']) and beside:
+                row.append(o)
+                break
+        else:
+            rows.append([o])
+    return '\n'.join('   '.join(p['text'] for p in sorted(row, key=lambda p: p['x']))
+                     for row in rows)
+
+
+# -------------------------------------------------------------------- bloodparse
+@functools.lru_cache(maxsize=None)
+def find_bloodparse():
+    """Path of the bloodparse program, or None."""
+    named = os.environ.get('DOCEXTRACT_BLOODPARSE')
+    if named:
+        return named if os.access(named, os.X_OK) else None
+    return (shutil.which('bloodparse') or
+            shutil.which('bloodparse', path=os.path.expanduser('~/.local/bin')))
+
+
+def run_bloodparse(path, *options):
+    """Markdown of a document, or None when bloodparse fails.
+
+    It is young software in a pre-alpha language, so it gets no network and limited time.
+    """
+    cmd = [find_bloodparse(), 'parse', '-q', '--no-ocr', '--format', 'markdown',
+           '--image-mode', 'off', '--office-reader', 'direct', *options, path]
+    boxed = []
+    if sys.platform == 'darwin' and os.path.exists('/usr/bin/sandbox-exec'):
+        boxed = ['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny network*)']
+    try:
+        r = subprocess.run(boxed + cmd, capture_output=True, timeout=BLOODPARSE_TIMEOUT)
+        if boxed and b'sandbox_apply' in r.stderr:  # we already run inside a sandbox
+            r = subprocess.run(cmd, capture_output=True, timeout=BLOODPARSE_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        warn(f'bloodparse failed on {path}: {type(e).__name__}')
+        return None
+    err = r.stderr.decode('utf-8', 'replace').strip()
+    if r.returncode != 0:
+        warn(f'bloodparse failed on {path} (exit {r.returncode}): {err[-200:]}')
+        return None
+    if err:
+        warn(f'bloodparse: {" ".join(err.split())[:300]}')
+    return r.stdout.decode('utf-8', 'replace')
+
+
+def bloodparse_pages(path, idxs, total):
+    """{0-based page: markdown} for the pages of a PDF; pages it cannot give are missing."""
+    keep = ['--keep-headers-footers', '--max-pages', str(max(total, 1))]
+    spec = [] if len(idxs) == total else ['--target-pages', ','.join(str(i + 1) for i in idxs)]
+    md = run_bloodparse(path, *keep, *spec)
+    if md is None:
+        return {}
+    parts = ('\n\n' + md.strip('\n') + '\n\n').split(BLOODPARSE_PAGE_BREAK)
+    if len(parts) == len(idxs):
+        return dict(zip(idxs, (p.strip() for p in parts)))
+    # A page holds a line that looks like the page break, or a page is missing: one by one.
+    with cf.ThreadPoolExecutor(4) as pool:
+        got = pool.map(lambda i: run_bloodparse(path, *keep, '--target-pages', str(i + 1)), idxs)
+        return {i: t.strip() for i, t in zip(idxs, got) if t is not None}
+
+
+def words_of(text):
+    text = re.sub(r'<!--.*?-->|</?[a-z][^>]*>|[*\\]', '', text, flags=re.S)
+    return collections.Counter(re.findall(r'[^\W_]+', html.unescape(text).lower()))
+
+
+def upright_text(page):
+    """The page's own words, without text that runs up the margin."""
+    import pymupdf
+    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    return ' '.join(''.join(sp['text'] for sp in ln['spans'])
+                    for b in page.get_text('dict', flags=flags).get('blocks', [])
+                    for ln in b.get('lines', []) if abs(ln['dir'][0]) > 0.9)
+
+
+def coverage(markdown, page_text):
+    """Share of the page's words that the markdown holds."""
+    want = words_of(page_text)
+    return sum((want & words_of(markdown)).values()) / max(1, sum(want.values()))
+
+
+def hidden_chars(page):
+    """Characters drawn invisibly, which bloodparse prints like any others.
+
+    A scan with a text layer from OCR is all invisible text under its picture, and fine.
+    """
+    n = sum(len(t.get('chars', ())) for t in page.get_texttrace()
+            if t.get('type') == 3 or t.get('opacity', 1) == 0)
+    if n < MIN_HIDDEN_CHARS:
+        return 0
+    area = abs(page.rect.width * page.rect.height) or 1.0
+    for img in page.get_image_info():
+        x0, y0, x1, y1 = img['bbox']
+        if abs((x1 - x0) * (y1 - y0)) / area > 0.5:
+            return 0
+    return n
 
 
 # ----------------------------------------------------------------------- helpers
@@ -334,21 +520,23 @@ def probe(path):
             info['image_text_pages'].append(i + 1)
     doc.close()
 
-    # The recommendation is per page, not per document: a single file often mixes
-    # row-per-record tables (which want --text) with stacked-header tables (which want
-    # markdown), so a single document-level verdict would be wrong for half of it.
+    # bloodparse markdown keeps wrapped values beside their label and handles stacked headers.
+    # The classic markdown does not always, so without bloodparse the advice is per page:
+    # --text for row-per-record tables, markdown for stacked headers.
+    markdown = bool(find_bloodparse())
     why = []
     if info['scanned_pages']:
         why.append(f'{len(info["scanned_pages"])} page(s) have no text layer; those are OCR\'d '
                    f'with Apple Vision either way')
     if info['table_pages']:
-        why.append(f'{len(info["table_pages"])} ruled table page(s): --text keeps every row '
-                   f'bound to its own value (cell binding 1.00)')
+        why.append(f'{len(info["table_pages"])} ruled table page(s): '
+                   + ('markdown keeps rows and columns apart, also where cells wrap' if markdown
+                      else '--text keeps every row bound to its own value (cell binding 1.00)'))
     if info['stacked_header_pages']:
         why.append(f'pages {info["stacked_header_pages"][:8]} look like they have stacked '
-                   f'multi-level headers, where markdown scored better (18/20 vs 9/20). This is '
+                   f'multi-level headers, where --text loses which column a value is in. This is '
                    f'a heuristic and does over-flag (a wrapped single-level header can trip it) '
-                   f'-- confirm with --screenshot before re-extracting those pages')
+                   f'-- confirm with --screenshot')
     if info['row_group_pages']:
         why.append(f'pages {info["row_group_pages"][:8]} have sideways row-group labels; read '
                    f'the row-group comments before attributing a row to a group')
@@ -358,8 +546,8 @@ def probe(path):
     if info['image_text_pages']:
         why.append(f'pages {info["image_text_pages"][:8]} carry a large image that may have text '
                    f'baked in; add --image-ocr to recover it')
-    info['recommend'] = '--text'
-    info['then_recheck_pages_with_markdown'] = info['stacked_header_pages']
+    info['recommend'] = 'markdown (default)' if markdown else '--text'
+    info['then_recheck_pages_with_markdown'] = [] if markdown else info['stacked_header_pages']
     info['because'] = why
     return info
 
@@ -404,7 +592,9 @@ def last_heading(page, min_len=4, max_len=80):
     otherwise unattributable when that page is read on its own.
     """
     spans = []
-    for b in page.get_text('dict').get('blocks', []):
+    import pymupdf
+    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    for b in page.get_text('dict', flags=flags).get('blocks', []):
         for ln in b.get('lines', []):
             for sp in ln.get('spans', []):
                 txt = sp['text'].strip()
@@ -449,7 +639,8 @@ def count_figures(page, min_area_frac=0.03):
 
 
 # --------------------------------------------------------------------------- PDF
-def extract_pdf(path, pages_spec=None, force_ocr=False, want='md', image_ocr=False):
+def extract_pdf(path, pages_spec=None, force_ocr=False, want='md', image_ocr=False,
+                engine='auto', ocr_jobs=OCR_JOBS):
     """Returns (list_of_page_dicts, meta). Each page: {page, text, engine, chars}."""
     try:
         import pymupdf
@@ -468,26 +659,44 @@ def extract_pdf(path, pages_spec=None, force_ocr=False, want='md', image_ocr=Fal
         chars[i] = n
         (ocr_pages if n < TEXT_LAYER_MIN_CHARS else text_pages).append(i)
 
-    md_by_page = {}
-    if text_pages and want == 'md':
+    md_by_page, engine_of, poor = {}, {}, {}
+    if text_pages and want == 'md' and engine != 'classic' and find_bloodparse():
+        hidden = [i for i in text_pages if hidden_chars(doc[i])]
+        if hidden:
+            warn(f'page(s) {[i + 1 for i in hidden]} hold invisible text; '
+                 f'reading them with pymupdf4llm')
+        clean = [i for i in text_pages if i not in hidden]
+        if clean:
+            for i, t in bloodparse_pages(path, clean, doc.page_count).items():
+                c = coverage(t, upright_text(doc[i]))
+                if c < MIN_COVERAGE:
+                    poor[i] = (c, t)
+                else:
+                    md_by_page[i], engine_of[i] = t, 'bloodparse'
+    rest = [i for i in text_pages if i not in md_by_page]
+    if rest and want == 'md':
         try:
             import pymupdf4llm
             # pymupdf4llm chats to stdout ("Using Tesseract for OCR processing."), which
             # would corrupt our markdown; capture it and re-emit on stderr.
             with captured_stdout_fd() as buf:
-                chunks = pymupdf4llm.to_markdown(doc, pages=text_pages, page_chunks=True)
+                chunks = pymupdf4llm.to_markdown(doc, pages=rest, page_chunks=True)
                 buf.seek(0)
                 noise = buf.read().strip()
             if noise:
                 warn('pymupdf4llm: ' + ' '.join(noise.split())[:200])
             # 1.28's page_chunks metadata carries no page number, but chunks come back
-            # in the order we requested, so zip them back onto text_pages.
-            for pno, chunk in zip(text_pages, chunks):
-                md_by_page[pno] = chunk.get('text', '')
+            # in the order we requested, so zip them back onto the pages.
+            for pno, chunk in zip(rest, chunks):
+                md_by_page[pno], engine_of[pno] = chunk.get('text', ''), 'pymupdf4llm'
         except ImportError:
             warn('pymupdf4llm not installed; falling back to plain text for text pages')
         except Exception as e:  # noqa: BLE001 - never let markdown extras break extraction
             warn(f'pymupdf4llm failed ({e}); falling back to plain text')
+    # Both engines can stumble on the same page: keep whichever kept more of its words.
+    for i, (c, t) in poor.items():
+        if c >= coverage(md_by_page.get(i, ''), upright_text(doc[i])):
+            md_by_page[i], engine_of[i] = t, 'bloodparse'
 
     def table_header_of(md):
         """Header + separator of the last *informative* markdown table in `md`.
@@ -515,15 +724,24 @@ def extract_pdf(path, pages_spec=None, force_ocr=False, want='md', image_ocr=Fal
 
     out = []
     tmpdir = None
+    read_scan = vision_ocr if engine == 'classic' else vision_lines
+    pool = cf.ThreadPoolExecutor(max(1, ocr_jobs))
     try:
-        for i in idxs:
-            if i in ocr_pages:
-                if tmpdir is None:
-                    tmpdir = tempfile.mkdtemp(prefix='docextract_')
+        # Each page is a process of its own, so read several at once. Drawing stays here:
+        # PyMuPDF is not safe to use from threads.
+        scans = {}
+        if ocr_pages:
+            tmpdir = tempfile.mkdtemp(prefix='docextract_')
+            if not have_vision():
+                build_vision()
+            for i in ocr_pages:
                 png = os.path.join(tmpdir, f'p{i+1}.png')
                 zoom = OCR_DPI / 72.0
                 doc[i].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom)).save(png)
-                t = vision_ocr(png) or ''
+                scans[i] = pool.submit(read_scan, png)
+        for i in idxs:
+            if i in ocr_pages:
+                t = scans[i].result() or ''
                 out.append({'page': i + 1, 'text': t.strip(), 'engine': 'vision-ocr',
                             'text_layer_chars': chars[i], 'figures': count_figures(doc[i])})
             else:
@@ -583,11 +801,12 @@ def extract_pdf(path, pages_spec=None, force_ocr=False, want='md', image_ocr=Fal
                         f'{", ".join(g["covers"])} -->' for g in groups)
                     t = note + '\n\n' + t
                 out.append({'page': i + 1, 'text': t.strip(),
-                            'engine': 'pymupdf4llm' if i in md_by_page else 'pymupdf',
+                            'engine': engine_of.get(i, 'pymupdf'),
                             'text_layer_chars': chars[i], 'figures': count_figures(doc[i]),
                             'row_groups': groups, 'last_heading': last_heading(doc[i]),
                             'is_table': is_table_page(doc[i])})
     finally:
+        pool.shutdown(cancel_futures=True)
         if tmpdir:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -600,8 +819,8 @@ def extract_pdf(path, pages_spec=None, force_ocr=False, want='md', image_ocr=Fal
 
 
 # ------------------------------------------------------------------------ images
-def extract_image(path):
-    t = vision_ocr(path) or ''
+def extract_image(path, engine='auto'):
+    t = (vision_ocr if engine == 'classic' else vision_lines)(path) or ''
     return ([{'page': 1, 'text': t.strip(), 'engine': 'vision-ocr',
               'text_layer_chars': 0, 'figures': 1}],
             {'pages_total': 1, 'pages_done': 1, 'ocr_pages': [1], 'figure_pages': [1]})
@@ -654,9 +873,19 @@ def extract_xlsx(path):
     return '\n'.join(parts)
 
 
-def extract_office(path):
-    """xlsx natively (for merge fidelity); everything else via MarkItDown."""
+def extract_office(path, engine='auto'):
+    """Word and PowerPoint via bloodparse; xlsx natively; everything else via MarkItDown.
+
+    Workbooks stay with openpyxl on purpose: bloodparse prints numbers rounded to their cell
+    format and leaves the covered cells of a merge empty.
+    """
     ext = os.path.splitext(path)[1].lower()
+    if ext in BLOODPARSE_EXT and engine != 'classic' and find_bloodparse():
+        txt = run_bloodparse(path)
+        if txt and txt.strip():
+            return ([{'page': 1, 'text': txt.strip(), 'engine': 'bloodparse',
+                      'text_layer_chars': len(txt)}],
+                    {'pages_total': 1, 'pages_done': 1, 'ocr_pages': []})
     if ext in XLSX_EXT:
         try:
             txt = extract_xlsx(path)
@@ -678,14 +907,15 @@ def extract_office(path):
 
 
 # --------------------------------------------------------------------- top level
-def extract(path, pages=None, force_ocr=False, want='md', image_ocr=False):
+def extract(path, pages=None, force_ocr=False, want='md', image_ocr=False,
+            engine='auto', ocr_jobs=OCR_JOBS):
     ext = os.path.splitext(path)[1].lower()
     if ext in PDF_EXT:
-        return extract_pdf(path, pages, force_ocr, want, image_ocr)
+        return extract_pdf(path, pages, force_ocr, want, image_ocr, engine, ocr_jobs)
     if ext in IMG_EXT:
-        return extract_image(path)
+        return extract_image(path, engine)
     if ext in OFFICE_EXT:
-        return extract_office(path)
+        return extract_office(path, engine)
     die(f'unsupported extension {ext!r} for {path}')
 
 
@@ -737,9 +967,10 @@ def iter_inputs(targets, recursive=True):
 
 def _one_file(job):
     """Extract one file and write its markdown. Runs in a worker process."""
-    src, indir, outdir, want, pages_spec, force_ocr, image_ocr, marks = job
+    src, indir, outdir, want, pages_spec, force_ocr, image_ocr, marks, engine, ocr_jobs = job
     try:
-        page_list, meta = extract(src, pages_spec, force_ocr, want, image_ocr=image_ocr)
+        page_list, meta = extract(src, pages_spec, force_ocr, want, image_ocr=image_ocr,
+                                  engine=engine, ocr_jobs=ocr_jobs)
     except SystemExit as e:
         return src, None, f'exit {e.code}'
     except Exception as e:  # noqa: BLE001 - one bad file must not kill the batch
@@ -769,6 +1000,11 @@ def main():
                     help='also OCR large images sitting on pages that DO have a text layer, '
                          'to recover text baked into a picture (off by default: it adds '
                          'lower-confidence text beside the exact text layer)')
+    ap.add_argument('--engine', choices=['auto', 'classic'],
+                    default=os.environ.get('DOCEXTRACT_ENGINE', 'auto'),
+                    help='auto (default): bloodparse for PDF markdown, Word and PowerPoint, '
+                         'checked page by page; classic: pymupdf4llm and MarkItDown, as before. '
+                         'DOCEXTRACT_ENGINE sets the default')
     ap.add_argument('--probe', action='store_true',
                     help='report what the document contains and which mode suits it, '
                          'then exit (cheap; reads no page twice)')
@@ -813,9 +1049,9 @@ def main():
     if dir_mode and want != 'json' and len(files) > 1:
         jobs = args.jobs or max(1, (os.cpu_count() or 2) - 2)
         if jobs > 1:
-            import concurrent.futures as cf
             payload = [(f, args.inputs[0], args.output, want, args.pages, args.force_ocr,
-                        args.image_ocr, not args.no_page_marks) for f in files]
+                        args.image_ocr, not args.no_page_marks, args.engine,
+                        max(1, OCR_JOBS // jobs)) for f in files]
             done = 0
             with cf.ProcessPoolExecutor(max_workers=jobs) as pool:
                 for src, ok, err in pool.map(_one_file, payload):
@@ -836,7 +1072,7 @@ def main():
     for src in files:
         try:
             pages, meta = extract(src, args.pages, args.force_ocr, want,
-                                  image_ocr=args.image_ocr)
+                                  image_ocr=args.image_ocr, engine=args.engine)
         except SystemExit:
             raise
         except Exception as e:  # noqa: BLE001 - one bad file must not kill a batch

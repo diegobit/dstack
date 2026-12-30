@@ -174,3 +174,31 @@ form. No handwriting, no non-Latin script, no photographed scans, no multi-colum
 The scans are clean synthetic renders, so they measure transcription rather than robustness to
 real-world scanning noise. Gaps of a few thousandths (0.9964 vs 0.9928) are inside the noise of a
 corpus this size; the large gaps are the trustworthy signals.
+
+## Round 3 — bloodparse, 2026-12-30
+
+bloodparse 0.1.1 took over PDF markdown, Word and PowerPoint. The tables above that say "markdown" are about
+pymupdf4llm, now `--engine classic`. Measured on private Italian documents, scripts not in this repo.
+
+| check | auto | classic |
+|---|---|---|
+| 12 application forms, 233 pages: label and value in the same row (1,566 pairs) | 1,299 | 901 |
+| the same forms, share of the page's words kept (mean) | 0.9999 | 0.8950 |
+| the same forms, time added up over the files | 7.0 s | 66.4 s |
+| 40 other PDFs, 125 pages: words kept (mean / worst file) | 0.998 / 0.961 | 0.965 / 0.800 |
+| 75-page paper, time | 4.1 s | 22 s |
+| Word file, time each (24 files) | 0.06 s | 0.64 s |
+
+Why each kind of input goes where it goes:
+
+- **`--text` and `--json` stay with PyMuPDF.** On 449 pairs of the forms, plain text kept 65% on one line with either
+  engine (values that wrap are the rest), bloodparse markdown 92%.
+- **Workbooks stay with openpyxl.** bloodparse prints 1234.56789 as 1234.57 when the cell shows two decimals, and
+  leaves the covered cells of a merge empty.
+- **Scans stay with Apple Vision.** Tesseract inside bloodparse found 97.0% of the words of 12 pages, Vision 97.5%
+  with less than half the processor time. Vision's loose pieces are now put back into rows: before, none of the 449
+  pairs of the scanned forms was on one line, now 65% are (68% with bloodparse). Up to 8 pages are read at once: 12 pages
+  went from 6.1 to 2.2 s.
+- **Each bloodparse page is checked** against the words of the page (at least 90%, upright text only) and for invisible
+  text, which bloodparse prints as if it could be seen. It runs without network and with a time limit: it is new
+  software in a pre-alpha language.

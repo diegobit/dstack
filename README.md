@@ -1,6 +1,8 @@
-# skills
+# dstack
 
-My agent skills
+The agent skills I use, short for *diegobit stack*. Named after
+[pstack](https://github.com/cursor/plugins/tree/main/pstack) and
+[tstack](https://github.com/t3dotgg/tstack).
 
 | Skill | What it does |
 |---|---|
@@ -22,8 +24,8 @@ My agent skills
 Clone the repo and link the skills you want into your agent's skill folder, for example:
 
 ```sh
-git clone https://github.com/diegobit/skills.git ~/code/skills
-ln -s ~/code/skills/file-pr ~/.claude/skills/file-pr
+git clone https://github.com/diegobit/dstack.git ~/code/dstack
+ln -s ~/code/dstack/file-pr ~/.claude/skills/file-pr
 ```
 
 Common folders: `~/.claude/skills` (Claude Code), `~/.agents/skills` and `~/.codex/skills`

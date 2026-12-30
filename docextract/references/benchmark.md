@@ -1,11 +1,11 @@
 # Why these engines — the measurements
 
-Benchmarked 2026-08-18 on an Apple M4 Max (macOS 15, arm64). Full write-up, method, caveats, the
+Rounds 1 and 2: 2026-08-18. Round 3, which brought in bloodparse and the current defaults: 2026-12-30. Apple M4 Max, arm64. Full write-up, method, caveats, the
 harness and a worked-examples gallery live in the private companion repo
 **[diegobit/doc-extraction-eval](https://github.com/diegobit/doc-extraction-eval)** — it is separate
 because the round-2 corpus is client tender documentation.
 
-## Method in one paragraph
+## Method of rounds 1 and 2
 
 Two experiments, because a tool can be great at one and useless at the other. For **OCR**, five
 pages whose text layer was already known were rendered to 300-DPI PNGs and rebuilt as **image-only
@@ -17,7 +17,7 @@ fully independent engine, agrees with poppler to within 0.4%.
 `F1` = token multiset overlap (markdown syntax stripped, so markdown emitters aren't penalized).
 `order` = fraction of concordant pairs among tokens unique to both texts.
 
-## OCR — image-only PDFs, independent ground truth (mean of 5 pages)
+## Round 1, OCR — image-only PDFs, independent ground truth (mean of 5 pages)
 
 | tool | F1 | recall | precision | order | sec/doc |
 |---|---|---|---|---|---|
@@ -34,7 +34,7 @@ Vision is the only engine above 0.94 on all five pages. Per-page worst cases sho
 on the dense IRS form liteparse missed **221** tokens where Vision missed **52**; on a numeric table
 liteparse missed **111** where Vision missed **14**.
 
-## Born-digital — recovering the text layer (mean of 4 documents)
+## Round 1, born-digital — recovering the text layer (mean of 4 documents)
 
 | tool | F1 | recall | precision | sec/doc |
 |---|---|---|---|---|
@@ -80,7 +80,8 @@ own word geometry, then each tool was asked whether the value stayed on its key'
 | pdfplumber (tuned) | 0.9619 |
 | markitdown | 0.7905 |
 
-This is why the skill says **use `--text` for tables**. It also caught a real bug here:
+`--text` won here because every pair fits on one line; on forms whose values wrap, bloodparse markdown wins
+(round 3), so markdown is the default advice now. This round also caught a real bug here:
 PyMuPDF's default `get_text()` emits block order, which scored **0.1429**; `get_text(sort=True)`
 lifted it to 1.0000 and improved round-1 CER from 0.2498 to 0.1308 at unchanged token F1.
 
@@ -93,13 +94,41 @@ docextract now handles the first two explicitly.
 
 ## Mode selection
 
-The two table shapes want opposite modes (row-per-record -> `--text` at cell binding 1.00;
-stacked multi-level header -> markdown, graded 18/20 vs 9/20), so no fixed rule is right for a
-document that contains both. `--probe` reports the page-level facts instead and recommends
-`--text` as the base, listing which pages to re-check in markdown. The stacked-header detector is
+With bloodparse installed, markdown is the advice for every page, and `--probe` says so. Without it the two table
+shapes want opposite modes (row-per-record -> `--text` at cell binding 1.00; stacked multi-level header -> markdown,
+graded 18/20 vs 9/20), so `--probe` recommends `--text` and lists the pages to re-check in markdown. The stacked-header detector is
 a heuristic: it separated the stacked page (12 hits) from a simple 3-column table (3), a financial
 statement (1) and a prose page (1), but it over-flags a wrapped single-level header -- confirmed
 one false positive on a Gantt-style table -- so the skill tells you to confirm with a screenshot.
+
+## Round 3 — bloodparse, 2026-12-30
+
+bloodparse 0.1.1 took over PDF markdown, Word and PowerPoint. In rounds 1 and 2, "markdown" is
+pymupdf4llm, now `--engine classic`. Measured on private Italian documents;
+`r3/forms.py` in the private repo reruns the comparison on any PDFs.
+
+| check | auto | classic |
+|---|---|---|
+| 12 application forms, 233 pages: label and value in the same row (1,566 pairs) | 1,299 | 901 |
+| the same forms, share of the page's words kept (mean) | 0.9999 | 0.8950 |
+| the same forms, time added up over the files | 7.0 s | 66.4 s |
+| 40 other PDFs, 125 pages: words kept (mean / worst file) | 0.998 / 0.961 | 0.965 / 0.800 |
+| 75-page paper, time | 4.1 s | 22 s |
+| Word file, time each (24 files) | 0.06 s | 0.64 s |
+
+Why each kind of input goes where it goes:
+
+- **`--text` and `--json` stay with PyMuPDF.** On 449 pairs of the forms, plain text kept 65% on one line with either
+  engine (values that wrap are the rest), bloodparse markdown 92%.
+- **Workbooks stay with openpyxl.** bloodparse prints 1234.56789 as 1234.57 when the cell shows two decimals, and
+  leaves the covered cells of a merge empty.
+- **Scans stay with Apple Vision.** Tesseract inside bloodparse found 97.0% of the words of 12 pages, Vision 97.5%
+  with less than half the processor time. Vision's loose pieces are now put back into rows: before, none of the 449
+  pairs of the scanned forms was on one line, now 65% are (68% with bloodparse). Up to 8 pages are read at once: 12 pages
+  went from 6.1 to 2.2 s.
+- **Each bloodparse page is checked** against the words of the page (at least 90%, upright text only) and for invisible
+  text, which bloodparse prints as if it could be seen. It runs without network and with a time limit: it is new
+  software in a pre-alpha language.
 
 ## Images inside PDFs
 
@@ -125,8 +154,9 @@ Three distinct cases, measured:
   **exits 0 with an empty file** when OCR fails.
 - **markitdown on PDFs** and **pdfplumber at defaults** lose inter-word spaces on LaTeX PDFs
   (`Providedproperattributionisprovided,Google…`). pdfminer's default `x_tolerance=3` is too wide;
-  `x_tolerance=1` fixes pdfplumber, but MarkItDown exposes no such knob. MarkItDown is still the
-  best choice for Office formats, which is where this skill uses it.
+  `x_tolerance=1` fixes pdfplumber, but MarkItDown exposes no such knob. Since round 3 the skill
+  uses it only for the formats bloodparse and openpyxl do not take, or where bloodparse is missing. On a Word table with
+  merged cells it moved values one column to the left.
 - **liteparse and merged spreadsheet cells**: it places a merged label at the merge's *visual
   centre*, so a group spanning three rows gets bound to only the middle one -- silently wrong
   data. pandas-backed readers instead leave `NaN`, ambiguous with a genuinely empty cell.
@@ -136,14 +166,15 @@ Three distinct cases, measured:
 
 ## Throughput (Apple M4 Max, 16 cores, warm)
 
-| workload | --text | markdown |
+| workload | --text | markdown (classic engine) |
 |---|---|---|
 | 100-page born-digital PDF | 4.8 s | 19.5 s |
 | scanned pages (all OCR'd) | 0.86 s/page | 0.86 s/page |
 | 1000 mixed docs, ~5 100 pages, 230 MB | 29 s | 299 s |
 
 Directory mode fans out over processes (~7.8x here: 100 docs 26.8 s serial -> 3.4 s on 14
-workers, byte-identical output). Born-digital ~0.05 s/page, scanned ~0.9 s/page.
+workers, byte-identical output). Born-digital ~0.05 s/page, scanned ~0.9 s/page. These are
+from before round 3: bloodparse markdown now takes about 0.05 s/page, and a single file reads up to 8 scanned pages at once.
 
 Validated against a second, independent corpus (34 documents / ~400 pages of Italian plant
 engineering: tabelloni, nested matrices, technical drawings) with no failures and no empty
@@ -174,31 +205,3 @@ form. No handwriting, no non-Latin script, no photographed scans, no multi-colum
 The scans are clean synthetic renders, so they measure transcription rather than robustness to
 real-world scanning noise. Gaps of a few thousandths (0.9964 vs 0.9928) are inside the noise of a
 corpus this size; the large gaps are the trustworthy signals.
-
-## Round 3 — bloodparse, 2026-12-30
-
-bloodparse 0.1.1 took over PDF markdown, Word and PowerPoint. The tables above that say "markdown" are about
-pymupdf4llm, now `--engine classic`. Measured on private Italian documents, scripts not in this repo.
-
-| check | auto | classic |
-|---|---|---|
-| 12 application forms, 233 pages: label and value in the same row (1,566 pairs) | 1,299 | 901 |
-| the same forms, share of the page's words kept (mean) | 0.9999 | 0.8950 |
-| the same forms, time added up over the files | 7.0 s | 66.4 s |
-| 40 other PDFs, 125 pages: words kept (mean / worst file) | 0.998 / 0.961 | 0.965 / 0.800 |
-| 75-page paper, time | 4.1 s | 22 s |
-| Word file, time each (24 files) | 0.06 s | 0.64 s |
-
-Why each kind of input goes where it goes:
-
-- **`--text` and `--json` stay with PyMuPDF.** On 449 pairs of the forms, plain text kept 65% on one line with either
-  engine (values that wrap are the rest), bloodparse markdown 92%.
-- **Workbooks stay with openpyxl.** bloodparse prints 1234.56789 as 1234.57 when the cell shows two decimals, and
-  leaves the covered cells of a merge empty.
-- **Scans stay with Apple Vision.** Tesseract inside bloodparse found 97.0% of the words of 12 pages, Vision 97.5%
-  with less than half the processor time. Vision's loose pieces are now put back into rows: before, none of the 449
-  pairs of the scanned forms was on one line, now 65% are (68% with bloodparse). Up to 8 pages are read at once: 12 pages
-  went from 6.1 to 2.2 s.
-- **Each bloodparse page is checked** against the words of the page (at least 90%, upright text only) and for invisible
-  text, which bloodparse prints as if it could be seen. It runs without network and with a time limit: it is new
-  software in a pre-alpha language.

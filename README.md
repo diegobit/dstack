@@ -9,6 +9,7 @@ The agent skills I use, short for *diegobit stack*. Named after
 | [agentic-qa-tests](agentic-qa-tests/) | Run the Agentic QA workflow: test, verify, plan bugs |
 | [docextract](docextract/) | Extract and summarize documents locally |
 | [file-pr](file-pr/) | Open a concise pull request |
+| [github-release](github-release/) | Write and publish readable GitHub Releases |
 | [leaving-pr-comments](leaving-pr-comments/) | Write clear GitHub PR comments |
 | [plan-tracker](plan-tracker/) | Maintain repo plans and ledger |
 | [review-loop](review-loop/) | Repeated code review, chosen model |
@@ -40,7 +41,7 @@ Most skills are instructions only. The exceptions:
 |---|---|
 | agentic-qa-tests | a harness with subagents: each of its four phases runs in a fresh one |
 | docextract | [`uv`](https://docs.astral.sh/uv/) (it runs the scripts and installs their Python packages on first use). OCR of scanned pages uses Apple's Vision framework, so it needs macOS and the Xcode command line tools; the rest works anywhere. Optional: [bloodparse](https://github.com/doug-andrade/bloodparse) on `PATH`, for faster and better PDF, Word and PowerPoint reading. |
-| file-pr, review-loop | [`gh`](https://cli.github.com/), signed in |
+| file-pr, github-release, review-loop | [`gh`](https://cli.github.com/), signed in |
 | telegram-notify | a `tg "<message>"` command on `PATH` that sends you a Telegram message (`-s` for a silent one). Mine is not in this repo. |
 | archived/harness-history | `python3`, `jq` |
 

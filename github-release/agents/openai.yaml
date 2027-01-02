@@ -1,0 +1,4 @@
+interface:
+  display_name: "GitHub Release"
+  short_description: "Write and publish readable release notes"
+  default_prompt: "Use $github-release to prepare the next release."
